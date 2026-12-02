@@ -35,7 +35,8 @@ Images in the sample folder for the 📁 picker: `[{"path": "samples/phone/phone
 Images are served at `/<path>`.
 
 ## POST /api/chat → `text/event-stream`
-Body: `{"session": "uuid", "text": "...?", "image": "samples/... or data:image/jpeg;base64,...?"}` (text, image or both).
+Body: `{"session": "uuid", "text": "...?", "image": "samples/... or data:image/jpeg;base64,...?", "has_turns": false}`
+(text, image or both; `session` must be a UUID, see "Many visitors" below).
 
 Events (each `data:` is JSON with a `type`):
 
@@ -82,15 +83,14 @@ Stats of ONE chat session (the top bar is per chat; a new chat or a newly played
 `stats` SSE event carries the same object for the session of that request.
 ```json
 {"session": "s-123", "turns": 3, "d3_calls": 2, "d3_ms_median": 290, "share": {"qwen9b": 1.0, "qwen27b": 0.0},
- "blocked": 0, "image_checks_avoided": 0,
- "model_seconds": {"routed": 1.9, "baseline_27b": 3.1},
- "tokens": {"routed": 1300, "baseline_27b": 6800, "d3": 9100, "note": "..."},
- "usd_per_million_chats": {"routed": 1055, "baseline_27b": 1722}, "gpu_usd_per_hour": 2.0,
- "baseline": {"correct": 25, "turns": 30, "measured": "2026-10-26 09:10"}}
+ "llm_turns": 1, "blocked": 0, "off_topic": 0, "image_checks_avoided": 0,
+ "model_ms": {"d3": 580, "llm": 1210, "total": 1795}, "llm_tokens": 156, "d3_tokens": 9100}
 ```
-`baseline_27b` = what Qwen 27B alone took for the same turns (measured per sample turn by bench/baseline_27b.py;
-the per-turn average for free-typed turns). `tokens.routed` counts Qwen tokens only; `tokens.d3` is D3's (mostly
-image) tokens. `image_checks_avoided` is 0 or 1 per chat. There is no `chats` field any more.
+`model_ms` = this chat's model time: every D3 call, every Qwen call, and all model calls (with Vela's routing); null
+before the first turn. `llm_tokens` = completion tokens Qwen wrote (null before the first turn); `d3_tokens` = what D3
+read, mostly image tokens. `image_checks_avoided` is 0 or 1 per chat. There is no `chats` field any more.
+(2026-11-04: `model_seconds`, `tokens`, `usd_per_million_chats`, `gpu_usd_per_hour` and `baseline`, the comparison
+with Qwen 27B alone and the cost figure, were removed. Step `tokens` for Qwen are completion tokens.)
 
 ## GET /api/turn/{turn}
 The stored `step` events of a past turn, so clicking an earlier message replays its flow on the right:
@@ -150,5 +150,84 @@ The stored `step` events of a past turn, so clicking an earlier message replays 
 - Yes/no questions where yes is good ("Shows a phone"): `borderline_from` above `threshold`; colour always comes from `status`.
 - Each `escalated` entry carries its own `status` (ok | borderline | bad).
 - `image_check` detail also carries `image` (the path or turn image id D3 judged).
-- POST /api/reset clears sessions and stats (between demo runs).
-- Stats `usd_per_million_chats` uses env GPU_USD_PER_HOUR (default 2.59, see README.md).
+- ~~POST /api/reset clears sessions and stats~~ (removed 2026-11-04: it wiped every visitor's chat; the UI never used it).
+- ~~Stats `usd_per_million_chats` uses env GPU_USD_PER_HOUR~~ (removed 2026-11-04 with the cost figure).
+
+## Many visitors (2026-11-04)
+- `session` must be a UUID (`crypto.randomUUID()`), else 400; there is no shared "default" chat any more.
+  `GET /api/stats?session=` also wants a UUID.
+- `has_turns` (bool): the page already had a turn in this chat. A session the server does not know (restarted, or the
+  chat was dropped) is a new chat when `has_turns` is false; when true the stream is one event
+  `{"type": "expired", "message": "This chat expired, starting a new one."}` and the page starts a new chat.
+- Chats live in memory: dropped 30 min after their last message, at most 300 (least recently used dropped first; a
+  chat mid-turn is never dropped). Dropping removes its stats and stored turns (`/api/turn/{id}` then 404s). A photo
+  kept for a chat without an order is dropped after 10 min.
+- Limits, answered without any model call by a `message` with verdict `rate_limited` ("You are sending messages
+  faster than this demo allows. ..."; the `guardrail` step is `blocked`, the rest `skipped`; no `done`, no stats):
+  10 messages per minute per chat; per visitor IP (first `X-Forwarded-For` hop, else the peer) 30 messages and 5 new
+  chats per minute. Requests from loopback without `X-Forwarded-For` (the presenter's machine, an SSH tunnel) have no
+  per-IP limits.
+- Capacity: at most 12 model calls at once per API (D3 `/v1/systemone`, chat completions, routing preview; env
+  `MODEL_SLOTS`), others wait. A wait over 15 s (`MODEL_WAIT_S`), a 429/503 that repeats after one retry (Retry-After
+  honoured, at most 5 s), or more than 50 chats mid-turn ends the turn with verdict `busy`, text "The service is busy,
+  please try again.": the node that was running is `failed` with summary "Service busy: <why>" and
+  `detail.capacity`, the nodes not reached are `skipped`; no `done`, no stats. At most 4 uploads are decoded at once
+  (JPEGs are decoded at reduced scale). The 25 MB body limit is checked before the body is read (413).
+- New verdicts: `busy`, `rate_limited`.
+- `GET /api/config`: `{"play_all": true, "landing_url": "", "health": {...}}` (env `PLAY_ALL`, default 1; 0 hides Play all,
+  as on the hosted Space; env `LANDING_URL`, default empty, the "All demos" link, hidden when empty).
+- `GET /healthz`: `{"ok": true}`, no model calls (liveness). `GET /health`: see "Model availability" below.
+- `GET /api/metrics`: `{"active_chats", "chats_in_memory", "busy", "rate_limited", "expired", "turns_last_hour",
+  "queued_calls": {"d3", "chat", "preview"}, "throttled_429_503", "memory_mb"}` (counts since start).
+- The server log has one line per turn: `turn <first 8 of chat id> verdict=... ms=... models=... 429s=...` (no
+  message text).
+
+## Model availability (2026-11-04)
+- The server tracks four models: `d3` (`/v1/systemone`), `preview` (the Router's routing preview), `qwen9b`, `qwen27b`
+  (`app/availability.py`). A background probe checks each one every `HEALTH_INTERVAL` s (default 30; a one-question D3
+  call, a routing preview, a 1-token chat completion; one at a time, outside the model-call slots). Every real call
+  feeds a circuit breaker: 3 failures in a row (connection error, timeout, 5xx, an unreadable answer, a 503 after the
+  retry) mark the model down for 30 s (`BREAKER_S`), calls to it are then skipped at once; one success marks it up.
+  429s and full slots are capacity (`busy`), not failures. A model that is down is probed again when its 30 s end.
+- Per-call timeouts: D3 10 s, preview 5 s, Qwen 9B 30 s, Qwen 27B 60 s (a streamed reply: the whole stream); env
+  `D3_TIMEOUT_S`, `PREVIEW_TIMEOUT_S`, `QWEN9B_TIMEOUT_S`, `QWEN27B_TIMEOUT_S`.
+- Pre-flight: when D3 is down, a turn answers at once with verdict `unavailable` and the text "The assistant is
+  unavailable right now. Please try again in a minute." (`guardrail` `failed` "D3 unavailable: nothing can be decided
+  without it, no model call", the rest `skipped`; no `done`, no stats, the chat is unchanged).
+- Fallbacks (the LLM only words a decision D3 already made):
+  - routing preview down: the d3-mini guardrail and model choice as before (`guardrail` summary ends "; Router
+    unavailable"). With one LLM down there is nothing to choose, so the D3 model choice is not asked.
+  - Qwen 9B down: Qwen 27B extracts the claim and writes the replies; Qwen 27B down: Qwen 9B. `router` detail then has
+    `fallback` (the model used instead) and `unavailable` (the LLMs that are down), and the summary says e.g. "Normal
+    turn, Qwen 9B; Qwen 9B unavailable, Qwen 27B instead". A call that fails mid-turn moves on to the other LLM in the
+    same turn (not after a timeout: no second wait). `reply` detail then has `fallback_from` and the summary starts
+    "Qwen 9B unavailable, written by Qwen 27B; ...". The `claim` step's `model` is the LLM that extracted it, its
+    detail `extraction` and summary say when it was not Qwen 9B.
+  - both LLMs down: `router` detail `fallback: null` ("language models unavailable: standard reply"); the claim is
+    taken from the order numbers in the text and D3 order matching (no order found: the usual `need_order` question),
+    and the reply is a fixed template per verdict with the order and policy details the flow knows: `reply` step
+    `done`, `model` null, summary "Standard reply: language models unavailable", detail
+    `{"standard": true, "reason": "...", "model": null}`. The same standard reply is used when the D3 reply check is
+    down ("Standard reply: the D3 reply check is unavailable"): unchecked words are not sent.
+- Mid-turn failure of D3 (or anything with no fallback): the running step is `failed` with one plain line ("D3
+  unavailable", "D3 timed out"), the steps not reached are `skipped` ("Not run"), then the `message` with verdict
+  `unavailable` and the text above; no `done`, no stats, and the chat is put back as it was before the turn (send the
+  message again). A bug in the flow: verdict `error`, the failed step says "Something went wrong on our side". No event
+  or API response carries exception text or a model API's answer; the detail is in `logs/server.log` (`models: ...`
+  lines for failures and breaker changes, a traceback for a bug).
+- `GET /api/health` (always 200, for the page) and `GET /health` (200 when every model is up, else 503, for scripts):
+  ```json
+  {"ok": false, "status": "qwen9b_down", "message": "Using Qwen 27B for all replies: Qwen 9B unavailable",
+   "d3": true, "preview": true, "qwen9b": false, "qwen27b": true,
+   "models": {"qwen9b": {"state": "down", "reason": "unavailable", "retry_in_s": 21, "checked_s_ago": 9}, "...": {}},
+   "probe_interval_s": 30}
+  ```
+  `status` / `message`: `ok` "All systems working", `checking` "Checking systems" (before the first probe),
+  `preview_down` "Router preview unavailable: D3 picks the model", `qwen9b_down`, `qwen27b_down` "Using Qwen 9B for
+  all replies: Qwen 27B unavailable", `standard` "Standard replies: language models unavailable", `unavailable`
+  "Assistant unavailable". `state`: `up | down | unknown`. `GET /api/config` also carries this object as `health`.
+- `/api/metrics` adds `unavailable` and `errors` counts. New verdict: `unavailable`. The `error` SSE event is no longer
+  sent.
+- Hosted APIs later: `ROUTER_URL` / `ROUTER_ADMIN_URL` may point anywhere OpenAI-compatible / System One;
+  `ROUTER_API_KEY` (and `ROUTER_ADMIN_API_KEY`, default the same key) are sent as a bearer token, `D3_MODEL` names the
+  D3 model.

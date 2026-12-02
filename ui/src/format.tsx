@@ -1,7 +1,7 @@
 /* Labels, tones and icons shared by the panels. */
 import type { LucideIcon } from "lucide-react";
 import {
-  Ban, Camera, CircleAlert, CircleCheck, CircleDot, CircleHelp, CircleSlash, EyeOff, FileX, Hash, Info, Lock, MessageCircleQuestion, MessageSquareOff, RefreshCw, Shuffle, ShieldAlert, UserRound,
+  Ban, Camera, CloudOff, CircleAlert, CircleCheck, CircleDot, CircleHelp, CircleSlash, EyeOff, FileX, Hash, Hourglass, Info, Lock, MessageCircleQuestion, MessageSquareOff, RefreshCw, Shuffle, ShieldAlert, UserRound,
 } from "lucide-react";
 import type { BadgeTone } from "./components/arc/badge/badge";
 import type { NodeKey, Verdict } from "./api";
@@ -25,6 +25,9 @@ export const VERDICT: Record<Verdict, VerdictMeta> = {
   bad_file: { label: "Not a photo file", short: "Bad file", tone: "warning", icon: FileX },
   ended: { label: "Chat ended", short: "Ended", tone: "neutral", icon: MessageSquareOff },
   error: { label: "Error", short: "Error", tone: "danger", icon: CircleAlert },
+  busy: { label: "Service busy", short: "Busy", tone: "warning", icon: Hourglass },
+  rate_limited: { label: "Too many messages", short: "Slow down", tone: "warning", icon: Hourglass },
+  unavailable: { label: "Assistant unavailable", short: "Unavailable", tone: "danger", icon: CloudOff },
 };
 /** Known verdicts get their entry; an unknown one gets a neutral chip with its own name, so a new server verdict never breaks the page. */
 export const verdictMeta = (v: string | undefined | null): VerdictMeta | null =>
@@ -38,7 +41,7 @@ export const NODE_LABEL: Record<NodeKey, string> = {
 /** What each node is, shown under the name while it waits. */
 export const NODE_HINT: Record<NodeKey, string> = {
   guardrail: "Vela jailbreak screen and D3 scope check on the message",
-  router: "Vela picks Qwen 9B or Qwen 27B for this turn",
+  router: "Vela picks Ministral 3B, gpt-oss-20b or gpt-oss-120b for this turn",
   claim: "Order, item, issue and part as JSON",
   policy: "Return window, delivery and price limit, in code",
   eligibility: "D3 text decision over the policy and complaint",
@@ -49,11 +52,11 @@ export const NODE_HINT: Record<NodeKey, string> = {
 export const D3_NODES: NodeKey[] = ["eligibility", "image_check"];
 
 const MODEL_NAME: Record<string, string> = {
-  qwen9b: "Qwen 9B", qwen27b: "Qwen 27B", "vllm-sr/d3-mini": "D3 mini", "vllm-sr/d3-flash": "D3 flash", "vllm-sr/d3-lite": "D3 lite",
+  ministral3b: "Ministral 3B", oss20b: "gpt-oss-20b", oss120b: "gpt-oss-120b", "vllm-sr/d3-mini": "D3 mini", "vllm-sr/d3-flash": "D3 flash", "vllm-sr/d3-lite": "D3 lite",
   "vllm-sr/d3-edge": "D3 edge", "vllm-sr/vela": "Vela", "Vela 2.0 (vllm-sr)": "Vela 2.0", "vllm-sr/guardrail": "Guardrail",
 };
 const oneModel = (m: string) => MODEL_NAME[m] || m.replace(/^vllm-sr\//, "");
-/** "qwen9b + vllm-sr/d3-mini" -> "Qwen 9B + D3 mini". */
+/** "oss20b + vllm-sr/d3-mini" -> "gpt-oss-20b + D3 mini". */
 export const modelName = (m: string | undefined) => (m ? m.split(/\s*\+\s*/).map(oneModel).join(" + ") : "");
 
 export const DASH = "–";

@@ -27,10 +27,12 @@ function diffText(sc: Scenario, got: Outcomes[string]) {
   }).join("\n");
 }
 
-export function Samples({ groups, error, playing, outcomes, used27, onPlay, onPlayAll, onStop }: {
+export function Samples({ groups, error, playing, outcomes, used27, playAll, onPlay, onPlayAll, onStop }: {
   groups: Group[]; error: string | null; playing: Playing | null; outcomes: Outcomes;
   /** What the last run of each scenario did; before a run the badge follows `uses_27b` from the bench. */
   used27: Used27;
+  /** Show Play all (off on the hosted copy: GET /api/config). */
+  playAll: boolean;
   onPlay: (group: string, sc: Scenario) => void; onPlayAll: () => void; onStop: () => void;
 }) {
   const reduce = useReducedMotion();
@@ -73,12 +75,12 @@ export function Samples({ groups, error, playing, outcomes, used27, onPlay, onPl
                           <li key={sc.id}>
                             <button type="button" className={styles.scenario} data-active={active || undefined} aria-current={active ? "true" : undefined}
                               onClick={() => onPlay(g.key, sc)} title={got ? diffText(sc, got) : sc.turns.map((t) => t.text ?? `[photo] ${t.image ?? ""}`).join("\n")}
-                              aria-label={`${sc.title}. ${sc.subtitle ?? ""}. Expected: ${exp?.label ?? sc.expected}${big ? ". Uses Qwen 27B" : ""}${ok == null ? "" : ok ? ". Matched" : ". Differs"}`}>
+                              aria-label={`${sc.title}. ${sc.subtitle ?? ""}. Expected: ${exp?.label ?? sc.expected}${big ? ". Uses gpt-oss-120b" : ""}${ok == null ? "" : ok ? ". Matched" : ". Differs"}`}>
                               <ExpectedIcon expected={sc.expected} />
                               <span className={styles.scText}>
                                 <span className={styles.scLine}>
                                   <span className={styles.scTitle}>{sc.title}</span>
-                                  {big && <span className={styles.b27} title={ran ? "Vela routed a turn of this run to Qwen 27B" : "Vela routes a turn of this chat to Qwen 27B"}>27B</span>}
+                                  {big && <span className={styles.b27} title={ran ? "Vela routed a turn of this run to gpt-oss-120b" : "Vela routes a turn of this chat to gpt-oss-120b"}>120B</span>}
                                   {active ? <span className={styles.live}>{`Turn ${playing!.turn + 1}/${sc.turns.length}`}</span>
                                     : ok != null && <span className={styles.result} data-ok={ok}>{ok ? "Matched" : "Differs"}</span>}
                                 </span>
@@ -102,7 +104,7 @@ export function Samples({ groups, error, playing, outcomes, used27, onPlay, onPl
       <div className={styles.foot}>
         {playing?.all
           ? <Button variant="secondary" onClick={onStop}><Square size={14} strokeWidth={2} aria-hidden="true" /> Stop</Button>
-          : <Button onClick={onPlayAll} disabled={!total}><Play size={14} strokeWidth={2} aria-hidden="true" /> Play all</Button>}
+          : playAll && <Button onClick={onPlayAll} disabled={!total}><Play size={14} strokeWidth={2} aria-hidden="true" /> Play all</Button>}
         {playing && !playing.all && <Button variant="ghost" onClick={onStop}>Stop</Button>}
       </div>
     </nav>

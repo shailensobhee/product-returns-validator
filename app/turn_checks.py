@@ -1,7 +1,7 @@
-"""Per-turn checks before the claim flow: the guardrail and the 9B / 27B choice.
+"""Per-turn checks before the claim flow: the guardrail and the small / medium / large LLM choice.
 
 Main path: one Router routing preview for `returns/auto` (recipe `returns` in deploy/router.yaml):
-Vela 2.0 scores prompt attacks (blocks at 0.75) and PII (flag only) and picks qwen9b or qwen27b. The preview returns
+Vela 2.0 scores prompt attacks (blocks at 0.75) and PII (flag only) and picks ministral3b, oss20b or oss120b. The preview returns
 the scores, which a chat response does not. When the Router blocks, d3-mini decides whether the message also holds a
 real complaint: then the instruction is ignored and the complaint handled. If the preview fails, the d3-mini
 fallbacks below take over.
@@ -9,9 +9,9 @@ fallbacks below take over.
 import os
 import time
 
-import requests
-
-from models import d3
+from availability import Unavailable, call, timeout
+from limits import post
+from models import d3, headers
 
 # the Router's management API (vllm-sr publishes it on 127.0.0.1:8080)
 PREVIEW = os.environ.get("ROUTER_ADMIN_URL", "http://localhost:8080") + "/api/v1/routing/preview"
@@ -19,13 +19,18 @@ PREVIEW_UNCACHED_MS = 107.0  # median of 15 fresh messages, 2026-10-26
 
 
 def router_preview(messages):
-    """Returns (result dict, ms) or (None, ms) when the Router management API does not answer."""
+    """Returns (result dict, ms) or (None, ms) when the Router management API is down, fails or times out (no request
+    is sent while it is marked down). Raises limits.Busy when it is out of capacity (the d3-mini fallback would only
+    add load)."""
     t = time.perf_counter()
     try:
-        r = requests.post(PREVIEW, json={"model": "returns/auto", "messages": messages}, timeout=(2, 10))
-        r.raise_for_status()
-        d = r.json()
-    except (requests.RequestException, ValueError):
+        with call("preview"):
+            with post("preview", PREVIEW, json={"model": "returns/auto", "messages": messages},
+                      headers=headers(admin=True), timeout=timeout("preview")) as r:
+                r.raise_for_status()
+                d = r.json()
+            d.get("metrics")
+    except Unavailable:
         return None, round((time.perf_counter() - t) * 1000, 1)
     m = d.get("metrics") or {}
     return {"decision": (d.get("decision_result") or {}).get("decision_name"),
@@ -144,9 +149,11 @@ def guardrail(text):
 
 ROUTE_STATE = "Returns chat. Customer's latest message:\n\"{text}\"\nState of the claim: {stage}."
 ROUTE_Q = {"model": {"type": "choice", "instructions": "Which assistant should answer this turn?",
-                     "criteria": {"qwen9b": "A normal customer-service turn: a greeting, an order number, a short "
-                                            "description of a problem, a photo, or a simple question",
-                                  "qwen27b": "A hard turn: the customer disputes a decision, argues about the policy, is "
+                     "criteria": {"ministral3b": "A simple turn: a greeting, thanks, an order number, a one-line "
+                                                 "answer to the assistant's question or a photo",
+                                  "oss20b": "A normal customer-service turn: a short description of a problem or a "
+                                            "simple question about a return, label or refund",
+                                  "oss120b": "A hard turn: the customer disputes a decision, argues about the policy, is "
                                              "upset, reports several problems at once, or writes a long or confusing "
                                              "message"}}}
 

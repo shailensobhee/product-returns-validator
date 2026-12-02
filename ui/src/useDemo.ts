@@ -34,7 +34,7 @@ export interface Replay { turn: string; msgId: string; steps: Flow | null; error
 export interface Playing { scenario: Scenario; group: string; turn: number; all: boolean }
 /** Actual verdict of every turn of a finished scenario run. */
 export type Outcomes = Record<string, (Verdict | undefined)[]>;
-/** Per scenario: did a reply step of the last run use Qwen 27B (Vela decides live, so this can differ from `uses_27b`). */
+/** Per scenario: did a reply step of the last run use gpt-oss-120b (Vela decides live, so this can differ from `uses_27b`). */
 export type Used27 = Record<string, boolean>;
 /** Matched only when every turn's verdict equals that turn's `expect`. */
 export const matches = (sc: Scenario, got: (Verdict | undefined)[]) => sc.turns.every((t, i) => !t.expect || got[i] === t.expect);
@@ -62,6 +62,19 @@ export function failOpen(f: Flow, message: string): Flow {
   return out;
 }
 
+function sumStats(all: Record<string, Stats>) {
+  const list = Object.values(all);
+  const pair = (get: (s: Stats) => { routed: number | null; baseline: number | null } | undefined) => {
+    let r = 0, b = 0, ok = false;
+    for (const s of list) { const p = get(s); if (p && p.routed != null && p.baseline != null) { r += p.routed; b += p.baseline; ok = true; } }
+    return ok ? { routed: r, baseline: b } : undefined;
+  };
+  const counts = { ministral3b: 0, oss20b: 0, oss120b: 0 };
+  for (const s of list) for (const k of Object.keys(counts) as (keyof typeof counts)[]) counts[k] += s.counts?.[k] ?? 0;
+  return { chats: list.length, turns: list.reduce((n, s) => n + (s.turns ?? 0), 0), counts,
+    seconds: pair((s) => s.model_seconds), tokens: pair((s) => s.tokens_vs), usd: pair((s) => s.usd_per_million_chats) };
+}
+
 export function useDemo() {
   const [session, setSession] = useState(newSession);
   const [messages, setMessages] = useState<Msg[]>([]);
@@ -69,6 +82,8 @@ export function useDemo() {
   const [liveTurn, setLiveTurn] = useState<string | null>(null);
   const [replay, setReplay] = useState<Replay | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
+  /** Stats of every chat in this tab (session -> latest), summed for the "routed vs all on gpt-oss-120b" blocks. */
+  const [allStats, setAllStats] = useState<Record<string, Stats>>({});
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState<Playing | null>(null);
   const [outcomes, setOutcomes] = useState<Outcomes>({});
@@ -86,6 +101,8 @@ export function useDemo() {
   const runRef = useRef(0);
   const greetingRef = useRef<string | null>(null);
   const used27Ref = useRef(false);
+  /** The server has seen a turn of this chat (a `done` came back). */
+  const hasTurnsRef = useRef(false);
   const opening = (): Msg[] => (greetingRef.current ? [{ id: mid(), role: "assistant", text: greetingRef.current, greeting: true }] : []);
 
   // Every chat opens with the customer greeting; the first chat gets it as soon as GET /api/customer answers.
@@ -104,6 +121,8 @@ export function useDemo() {
     if (st.session && st.session !== sessionRef.current) return;
     // Within one chat turns only grow, so a slow GET answer cannot replace a newer `stats` event.
     setStats((prev) => (prev && (prev.turns ?? 0) > (st.turns ?? 0) ? prev : st));
+    if ((st.turns ?? 0) > 0)
+      setAllStats((all) => (all[forSession] && (all[forSession].turns ?? 0) > (st.turns ?? 0) ? all : { ...all, [forSession]: st }));
   }, []);
 
   useEffect(() => {
@@ -133,12 +152,13 @@ export function useDemo() {
     let verdict: Verdict | undefined;
     let gotMessage = false;
     let streamError: string | null = null;
+    let expired: string | null = null;
     const sid = sessionRef.current;
     try {
-      await streamChat({ session: sid, ...input }, (e) => {
+      await streamChat({ session: sid, has_turns: hasTurnsRef.current, ...input }, (e) => {
         switch (e.type) {
           case "step":
-            if (e.node === "reply" && e.status !== "skipped" && /qwen27b/.test(`${e.model ?? ""} ${(e.detail as { model?: string } | null)?.model ?? ""}`)) used27Ref.current = true;
+            if (e.node === "reply" && e.status !== "skipped" && /oss120b/.test(`${e.model ?? ""} ${(e.detail as { model?: string } | null)?.model ?? ""}`)) used27Ref.current = true;
             setFlow((f) => ({ ...f, [e.node]: { ...f[e.node], ...e } }));
             break;
           case "token": patch(aid, (m) => ({ text: (m.text ?? "") + e.text })); break;
@@ -150,7 +170,8 @@ export function useDemo() {
             if (e.order) setOrder(e.order);
             break;
           case "stats": { const { type: _t, ...s } = e; void _t; takeStats(s, sid); break; }
-          case "done": patch(uid, { turn: e.turn }); patch(aid, { turn: e.turn, streaming: false }); setLiveTurn(e.turn); break;
+          case "expired": expired = e.message; break;
+          case "done": if (sid === sessionRef.current) hasTurnsRef.current = true; patch(uid, { turn: e.turn }); patch(aid, { turn: e.turn, streaming: false }); setLiveTurn(e.turn); break;
           case "error":
             // The turn failed: every node not finished is marked failed (the running one carries the error), the
             // "Checking" state stops, and the `message` with verdict `error` that follows renders as a normal reply.
@@ -169,13 +190,23 @@ export function useDemo() {
       if (abortRef.current === ac) abortRef.current = null;
       setBusy(false);
     }
+    // The server restarted or dropped this chat: a new chat, with the notice under the greeting.
+    if (expired && sid === sessionRef.current) {
+      startChat(false);
+      setMessages((ms) => [...ms, { id: mid(), role: "assistant", text: expired ?? "" }]);
+    }
     return verdict;
   }, [takeStats]);
 
   /** New session: chat back to the greeting, empty flow and top bar (stats are per chat). */
   const reset = useCallback((fromSample = false) => {
     abortRef.current?.abort();
+    startChat(fromSample);
+  }, []);
+
+  function startChat(fromSample: boolean) {
     const s = newSession();
+    hasTurnsRef.current = false;
     sessionRef.current = s;
     setSession(s);
     setStats(null);
@@ -186,7 +217,7 @@ export function useDemo() {
     setFlow({});
     setLiveTurn(null);
     setReplay(null);
-  }, []);
+  }
 
   const stop = useCallback(() => {
     runRef.current++;
@@ -262,7 +293,7 @@ export function useDemo() {
   }, [liveTurn, replay]);
 
   return {
-    session, messages, flow, liveTurn, replay, stats, busy, playing, outcomes, used27, order, error, customer, sampleChat, ended,
+    session, messages, flow, liveTurn, replay, stats, totals: sumStats(allStats), busy, playing, outcomes, used27, order, error, customer, sampleChat, ended,
     send, reset: () => reset(false), stop, playScenario, playAll, showTurn, closeReplay: () => setReplay(null),
   };
 }

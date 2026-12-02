@@ -2,10 +2,11 @@
 
 export type Verdict =
   | "accept" | "retake" | "mismatch" | "no_damage" | "not_eligible" | "human" | "clarify" | "blocked" | "need_photo" | "need_order"
-  | "need_problem" | "closed" | "off_topic" | "info" | "bad_file" | "error" | "ended";
+  | "need_problem" | "closed" | "off_topic" | "info" | "bad_file" | "error" | "ended" | "busy" | "rate_limited" | "unavailable";
 
 /** `model`: the LLM that wrote this turn's reply in the last bench run (null for a fixed reply). */
-export interface Turn { text?: string; image?: string; expect?: Verdict; model?: "qwen9b" | "qwen27b" | null }
+export type Llm = "ministral3b" | "oss20b" | "oss120b";
+export interface Turn { text?: string; image?: string; expect?: Verdict; model?: Llm | null }
 export interface Scenario {
   id: string; title: string; subtitle?: string; order?: string | null; product?: string | null; expected: Verdict; turns: Turn[];
   /** Vela routed a turn of this chat to Qwen 27B in the last bench run. */
@@ -52,7 +53,11 @@ export interface GuardrailDetail {
   jailbreak?: number; pii?: boolean; flagged?: boolean; complaint?: number; router_decision?: string; scope_check?: D3Detail | null;
 }
 /** Vela's pick for this turn; `chosen` is null when a guard decision means no model is called. No probabilities. */
-export interface RouterDetail { chosen?: string | null; router_decision?: string; reason?: string }
+export interface RouterDetail {
+  chosen?: string | null; router_decision?: string; reason?: string;
+  /** Set when an LLM is down: the LLM that writes the reply instead (null: a standard reply, no LLM), and which are down. */
+  fallback?: string | null; unavailable?: string[];
+}
 /** D3 order matching on the claim step (no order number in the message): one choice question `order`. `ms` only if the server times it. */
 export interface OrderMatch extends D3Detail { threshold?: number; ms?: number }
 export interface ClaimDetail {
@@ -62,7 +67,10 @@ export interface PolicyDetail { rules: { label: string; ok: boolean }[] }
 export interface DecisionDetail { verdict: Verdict; reasons?: string[]; rule?: string }
 /** D3 check of the worded reply before it is streamed; a reply that claims an approval not given is replaced. */
 export interface ReplyCheck { model?: string; claims_approval: number; threshold: number; replaced: boolean; ms?: number; original?: string }
-export interface ReplyDetail { model?: string; tokens?: number; reply_check?: ReplyCheck | null }
+/** `standard`: no LLM could word the reply, so a fixed template words the decision (`reason` says why). */
+export interface ReplyDetail {
+  model?: string | null; tokens?: number; reply_check?: ReplyCheck | null; fallback_from?: string; standard?: boolean; reason?: string;
+}
 
 export interface StepEvent {
   type: "step"; node: NodeKey; status: NodeStatus; model?: string; ms?: number; summary?: string; detail?: unknown;
@@ -71,11 +79,20 @@ export interface StepEvent {
 /** Stats of one chat session (GET /api/stats?session=<id> and the `stats` SSE event). */
 export interface Stats {
   session?: string; turns?: number; d3_calls?: number; d3_ms_median?: number | null;
-  share?: { qwen9b?: number; qwen27b?: number } | null;
+  share?: Partial<Record<Llm, number>> | null;
+  counts?: Partial<Record<Llm, number>>;
+  llm_turns?: number;
+  /** Routed (Vela + D3 + picked LLMs) vs every turn on gpt-oss-120b alone (bench/baseline_120b.py). */
+  model_seconds?: { routed: number | null; baseline: number | null };
+  tokens_vs?: { routed: number | null; baseline: number | null };
+  usd_per_million_chats?: { routed: number | null; baseline: number | null };
+  gpu_usd_per_hour?: number;
   blocked?: number; off_topic?: number; image_checks_avoided?: number;
-  model_seconds?: { routed: number | null; baseline_27b: number | null };
-  tokens?: { routed: number | null; baseline_27b: number | null; d3?: number; note?: string };
-  usd_per_million_chats?: { routed: number | null; baseline_27b: number | null };
+  /** This chat's model time in ms; null before its first turn. */
+  model_ms?: { d3: number; llm: number; total: number } | null;
+  /** Completion tokens Qwen wrote in this chat; null before its first turn. */
+  llm_tokens?: number | null;
+  d3_tokens?: number;
 }
 
 export type ChatEvent =
@@ -84,6 +101,8 @@ export type ChatEvent =
   | { type: "message"; role: "assistant"; text: string; verdict?: Verdict; order?: OrderInfo | null; policy_ref?: PolicyRef | null; ended?: Ended | null }
   | ({ type: "stats" } & Stats)
   | { type: "done"; turn: string }
+  /** The server no longer knows this chat (restarted or dropped it): start a new one. */
+  | { type: "expired"; message: string }
   | { type: "error"; message: string };
 
 const JSON_TIMEOUT_MS = 8000;
@@ -107,6 +126,16 @@ async function getJson<T>(path: string): Promise<T> {
 export const getSamples = () =>
   getJson<Partial<Samples>>("api/samples").then((d): Samples => ({ groups: d.groups ?? [], policies: d.policies ?? {} }));
 export const getCustomer = () => getJson<Customer>("api/customer");
+/** GET /api/health: which models are up, and the top bar's plain-words status (docs/API.md "Model availability"). */
+export type HealthStatus = "ok" | "checking" | "preview_down" | "llm_down" | "standard" | "unavailable";
+export interface Health {
+  ok: boolean; status: HealthStatus | string; message: string;
+  models?: Record<string, { state: "up" | "down" | "unknown"; reason?: string | null; retry_in_s?: number | null }>;
+}
+export const getHealth = () => getJson<Health>("api/health");
+/** GET /api/config: `play_all` false hides Play all (hosted copy); `landing_url` is the page of all demos ("" hides the link). */
+export type Config = { play_all?: boolean; landing_url?: string };
+export const getConfig = () => getJson<Config>("api/config");
 export const getGallery = () => getJson<GalleryItem[]>("api/gallery");
 export const getStats = (session: string) => getJson<Stats>(`api/stats?session=${encodeURIComponent(session)}`);
 /** The contract says "the stored step events of a past turn"; accept `{steps: [...]}`, `{events: [...]}` or a bare array. */
@@ -117,7 +146,8 @@ export const getTurn = (turn: string) =>
 
 /** POST /api/chat and feed each SSE event to onEvent. Resolves when the stream ends. */
 export async function streamChat(
-  body: { session: string; text?: string; image?: string; action?: "review" },
+  /** `has_turns`: this chat already had a turn, so an unknown session is an expired chat, not a new one. */
+  body: { session: string; text?: string; image?: string; action?: "review"; has_turns?: boolean },
   onEvent: (e: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -153,7 +183,9 @@ export async function streamChat(
 }
 
 export const errText = (e: unknown) => String((e as Error)?.message || e);
+/** A random UUID (the server accepts only UUID-shaped session ids); randomUUID needs a secure context. */
 export const newSession = () =>
-  typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID()
+    : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ (Math.random() * 16) >> (+c / 4)).toString(16));
 /** Sample paths are relative ("samples/phone/x.jpg"); data URLs pass through. */
 export const imageUrl = (p: string) => (p.startsWith("data:") || p.startsWith("blob:") || /^https?:/.test(p) ? p : p.replace(/^\/+/, ""));

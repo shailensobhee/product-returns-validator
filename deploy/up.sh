@@ -4,7 +4,7 @@
 # it model loading. Re-running is safe: parts that are already up and healthy are left alone.
 #
 # Environment (all optional): DOCKER ("sudo docker" where Docker needs sudo), VLLM_SR (vllm-sr CLI path),
-# GPU (GPU index, default 0), HF_HOME, HOST/PORT (demo server, default 127.0.0.1:8602), GPU_USD_PER_HOUR,
+# GPU (GPU index, default 0), HF_HOME, HOST/PORT (demo server, default 127.0.0.1:8602),
 # plus GPU_UTIL_27B / GPU_UTIL_9B (vLLM memory shares, default 0.62 / 0.13).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -82,8 +82,8 @@ curl -sf -m 3 "http://$HOST:$PORT/health" >/dev/null && echo "demo server alread
 ./start_server.sh --bg >/dev/null
 started server
 for _ in $(seq 12); do curl -s -m 3 "http://$HOST:$PORT/" >/dev/null && break; sleep 2; done
-# /health probes every part the way the flow calls it (the routing preview for returns/auto, D3, both Qwen models);
-# allow a few rounds while the Router's models warm up.
+# /health reports the server's background probes (the routing preview for returns/auto, D3, both Qwen models; every
+# 30 s); allow a few rounds while the Router's models warm up.
 health=""
 for _ in $(seq 24); do
   health=$(curl -s -m 60 "http://$HOST:$PORT/health" || true)

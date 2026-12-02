@@ -132,6 +132,17 @@ const caseOf = (path) => {
 const productOfPath = (path) => String(path).match(/samples\/([^/]+)\//)?.[1] ?? null;
 const WRONG_SHOWS = { laptop: "mug", suitcase: "lamp", phone: "headphones", mug: "glass", glass: "mug", sneaker: "suitcase", headphones: "phone", lamp: "suitcase", bottle: "glass" };
 
+const HEALTH_WORDS = {
+  ok: "All systems working", qwen9b_down: "Using Qwen 27B for all replies: Qwen 9B unavailable",
+  standard: "Standard replies: language models unavailable", unavailable: "Assistant unavailable",
+};
+function mockHealth() {
+  const status = HEALTH_WORDS[process.env.MOCK_HEALTH] ? process.env.MOCK_HEALTH : "ok";
+  const down = { ok: [], qwen9b_down: ["qwen9b"], standard: ["qwen9b", "qwen27b"], unavailable: ["d3"] }[status];
+  const models = Object.fromEntries(["d3", "preview", "qwen9b", "qwen27b"].map((m) => [m, { state: down.includes(m) ? "down" : "up" }]));
+  return { ok: status === "ok", status, message: HEALTH_WORDS[status], models };
+}
+
 function gallery() {
   // Real files under data/samples/<product>/; a small synthetic set only if the folder is empty.
   const dir = join(DATA, "samples"), real = [];
@@ -180,7 +191,6 @@ ${overlays.join("\n")}
 }
 
 // ---------- stats (per chat session, docs/API.md "GET /api/stats?session=<id>") ----------
-const USD_PER_GPU_HOUR = 2;
 const freshStats = () => ({
   turns: 0, d3_calls: 0, d3_ms: [], share: { qwen9b: 0, qwen27b: 0 }, blocked: 0, off_topic: 0, image_checks_avoided: 0,
   model_ms: { routed: 0, baseline_27b: 0 }, tokens: { routed: 0, baseline_27b: 0, d3: 0 },
@@ -196,15 +206,13 @@ function statsPayload(sid) {
     d3_ms_median: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
     share: n ? { qwen9b: round2(stats.share.qwen9b / n), qwen27b: round2(stats.share.qwen27b / n) } : null,
     blocked: stats.blocked, off_topic: stats.off_topic, image_checks_avoided: Math.min(1, stats.image_checks_avoided),
-    model_seconds: { routed: 0, baseline_27b: null },
-    tokens: { routed: 0, baseline_27b: null, d3: stats.tokens.d3, note: "LLM tokens only; D3 reads images as tokens too (d3)" },
-    usd_per_million_chats: { routed: null, baseline_27b: null }, gpu_usd_per_hour: USD_PER_GPU_HOUR,
+    model_ms: null, llm_tokens: null, d3_tokens: stats.tokens.d3,
   };
   if (stats.turns) {
-    out.model_seconds = { routed: Math.round(stats.model_ms.routed / 100) / 10, baseline_27b: Math.round(stats.model_ms.baseline_27b / 100) / 10 };
-    out.tokens = { ...out.tokens, routed: stats.tokens.routed, baseline_27b: stats.tokens.baseline_27b };
-    const perChat = (ms) => Math.round((ms / 1000) * (USD_PER_GPU_HOUR / 3600) * 1e6);
-    out.usd_per_million_chats = { routed: perChat(stats.model_ms.routed), baseline_27b: perChat(stats.model_ms.baseline_27b) };
+    // the mock's routed time includes D3; split it so the bar shows decision, LLM and total time
+    const d3 = stats.d3_ms.reduce((a, v) => a + v, 0);
+    out.model_ms = { d3, llm: Math.max(0, stats.model_ms.routed - d3), total: stats.model_ms.routed };
+    out.llm_tokens = stats.tokens.routed;
   }
   return out;
 }
@@ -747,6 +755,8 @@ createServer(async (req, res) => {
     if (p === "/api/samples" && req.method === "GET") return json(res, 200, samplesPayload());
     if (p === "/api/customer" && req.method === "GET") return json(res, 200, customerPayload());
     if (p === "/api/gallery" && req.method === "GET") return json(res, 200, gallery());
+    // MOCK_HEALTH=qwen9b_down|standard|unavailable shows the top bar's health badge in that state
+    if (p === "/api/health" && req.method === "GET") return json(res, 200, mockHealth());
     if (p === "/api/stats" && req.method === "GET") return json(res, 200, statsPayload(url.searchParams.get("session") || ""));
     if (p === "/api/reset" && req.method === "POST") {
       sessions.clear(); turns.clear();
